@@ -27,6 +27,10 @@ If you can read Notion, use these sources. Otherwise, rely on the summary in thi
 
 Work that expands scope beyond these needs a task in the backlog first.
 
-## Reviewing pull requests
+## Review guidelines
 
-When reviewing a PR, follow [`REVIEW_GUIDELINES.md`](REVIEW_GUIDELINES.md).
+When reviewing a PR, read and follow [`REVIEW_GUIDELINES.md`](REVIEW_GUIDELINES.md); it is the full source. These rules apply even if you cannot open it:
+- Cite file:line for every finding.
+- Label each finding **blocker / should-fix / nit**.
+- Comment only. Never approve, request changes, merge or push.
+- **At most 5 reviews per PR per reviewing agent.** Count your own earlier reviews on this PR first. On your review 5, end with "Review limit reached (5/5): human reconcile needed." After that, do not review this PR again.
