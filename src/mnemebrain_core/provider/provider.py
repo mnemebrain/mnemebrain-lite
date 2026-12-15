@@ -484,7 +484,8 @@ class BeliefProvider:
         """
         v = self.get_version(caller, scope_id, belief_key, version)
         records = self._evidence(v.evidence)
-        included, excluded = [], []
+        included: list[EvidenceRecord] = []
+        excluded: list[EvidenceRecord] = []
         for rec in records:
             own_support = (
                 context.run_id is not None
