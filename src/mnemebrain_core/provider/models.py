@@ -86,6 +86,10 @@ class ProvenanceLevel(str, Enum):
     HUMAN_CONFIRMED = "human_confirmed"
 
 
+class IntakeConflict(ValueError):
+    """An external id was reused with a different payload or for another belief."""
+
+
 class VersionNotFound(LookupError):
     """The requested version does not exist."""
 

@@ -212,6 +212,38 @@ class ProviderStore:
         )
         return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
 
+    # -- intake ----------------------------------------------------------
+    def get_intake_row(self, scope_id: str, external_id: str) -> dict[str, Any] | None:
+        rows = self.q(
+            "MATCH (i:PIntake {pk: $pk}) RETURN i.payload_digest, i.evidence_id, i.result",
+            {"pk": belief_pk(scope_id, external_id)},
+        )
+        if not rows:
+            return None
+        return {
+            "payload_digest": rows[0][0],
+            "evidence_id": rows[0][1],
+            **json.loads(rows[0][2]),
+        }
+
+    def insert_intake_row(
+        self,
+        scope_id: str,
+        external_id: str,
+        payload_digest: str,
+        evidence_id: str,
+        result: dict[str, Any],
+    ) -> None:
+        self.q(
+            "CREATE (:PIntake {pk: $pk, payload_digest: $d, evidence_id: $e, result: $r})",
+            {
+                "pk": belief_pk(scope_id, external_id),
+                "d": payload_digest,
+                "e": evidence_id,
+                "r": json.dumps(result),
+            },
+        )
+
     # -- outbox ----------------------------------------------------------
     def append_event(self, data: dict[str, Any]) -> int:
         rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")

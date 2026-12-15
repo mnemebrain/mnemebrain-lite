@@ -29,6 +29,7 @@ from mnemebrain_core.provider.models import (
     EvidenceIntake,
     EvidenceRecord,
     EvidenceRef,
+    IntakeConflict,
     Lifecycle,
     ProvenanceLevel,
     ScopeForbidden,
@@ -231,10 +232,25 @@ class BeliefProvider:
     def add_evidence(
         self, caller: Caller, scope_id: str, belief_key: str, intake: EvidenceIntake
     ) -> BeliefVersion:
-        """Record evidence and the revision it causes, atomically."""
+        """Record evidence and the revision it causes, atomically and idempotently.
+
+        ``external_id`` is unique per scope. A retry with the same payload returns
+        the version the first submission committed; another payload is a conflict.
+        """
         _check_scope(caller, scope_id)
+        payload_digest = digest("payload", intake.model_dump(mode="json"))
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
+            seen = self._store.get_intake_row(scope_id, intake.external_id)
+            if seen is not None:
+                if (
+                    seen["payload_digest"] != payload_digest
+                    or seen["belief_key"] != belief_key
+                ):
+                    raise IntakeConflict(
+                        "external_id already used with a different payload"
+                    )
+                return self._version(pk, seen["version"])
             head = self._version(pk, rec.head_version)
             now = self._clock()
             record = EvidenceRecord(
@@ -243,7 +259,7 @@ class BeliefProvider:
                 scope_id=scope_id,
                 belief_key=belief_key,
                 external_id=intake.external_id,
-                payload_digest=digest("payload", intake.model_dump(mode="json")),
+                payload_digest=payload_digest,
                 source_ref=intake.source_ref,
                 content=intake.content,
                 polarity=intake.polarity,
@@ -259,6 +275,13 @@ class BeliefProvider:
             )
             self._store.insert_evidence_row(
                 pk, record.evidence_id, 1, record.model_dump(mode="json")
+            )
+            self._store.insert_intake_row(
+                scope_id,
+                intake.external_id,
+                payload_digest,
+                record.evidence_id,
+                {"belief_key": belief_key, "version": head.version + 1},
             )
             refs = [
                 *head.evidence,
