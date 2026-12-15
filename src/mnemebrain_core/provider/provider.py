@@ -66,6 +66,7 @@ def _record(row: dict[str, Any]) -> BeliefRecord:
 def _assign_provenance(
     caller: Caller,
     scope_id: str,
+    belief_key: str,
     intake: EvidenceIntake,
     verifier: LedgerVerifier | None,
 ) -> ProvenanceLevel:
@@ -82,8 +83,14 @@ def _assign_provenance(
             )
         return ProvenanceLevel.HUMAN_CONFIRMED
     if cls == CallerClass.VEYRACT_KERNEL and intake.ledger_event_ref is not None:
+        if intake.approval_kind is not None:
+            raise LedgerVerificationError("a ledger event is not an approval")
         if verifier is None or not verifier.verify(
-            intake.ledger_event_ref, scope_id, intake.artifact_digest
+            intake.ledger_event_ref,
+            scope_id,
+            intake.artifact_digest,
+            belief_key,
+            intake.polarity.value,
         ):
             raise LedgerVerificationError(
                 "ledger event unknown, uncommitted or mismatched"
@@ -95,7 +102,11 @@ def _assign_provenance(
         CallerClass.VEYRACT_OBSERVE: ProvenanceLevel.EXTERNAL_OBSERVED,
         CallerClass.VEYRACT_KERNEL: ProvenanceLevel.EXTERNAL_OBSERVED,
         CallerClass.MIGRATION: ProvenanceLevel.UNVERIFIED,
-    }[cls]
+    }.get(cls) or _refuse_class()
+
+
+def _refuse_class() -> ProvenanceLevel:
+    raise ScopeForbidden()
 
 
 def _refs(records: list[EvidenceRecord]) -> list[EvidenceRef]:
@@ -318,7 +329,7 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         the version the first submission committed; another payload is a conflict.
         """
         _check_scope(caller, scope_id)
-        level = _assign_provenance(caller, scope_id, intake, self._ledger)
+        level = _assign_provenance(caller, scope_id, belief_key, intake, self._ledger)
         payload_digest = digest("payload", intake.model_dump(mode="json"))
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
@@ -352,7 +363,7 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 time_validity=intake.time_validity,
                 provenance_level=level,
                 caller_id=caller.caller_id,
-                producer_run_id=intake.producer_run_id,
+                producer_run_id=caller.run_id,
                 ledger_event_ref=intake.ledger_event_ref,
                 artifact_digest=intake.artifact_digest,
             )
@@ -620,8 +631,13 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
     ) -> None:
         """Keep versions from ``from_version`` onward while ``run_id`` is active (R12)."""
         _check_scope(caller, scope_id)
-        pk, _ = self._require(scope_id, belief_key)
         with self._store.transaction():
+            pk, rec = self._require(scope_id, belief_key)
+            stored = self._store.version_numbers(pk)
+            if from_version > rec.head_version:
+                raise VersionNotFound(f"version {from_version} not found")
+            if not stored or from_version < stored[0]:
+                raise VersionUnavailable(f"version {from_version} was removed by retention")
             self._store.insert_pin(run_id, pk, from_version)
 
     def unpin(self, caller: Caller, run_id: str) -> None:
@@ -632,8 +648,13 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
     def prune(
         self, caller: Caller, scope_id: str, belief_key: str, keep_from_version: int
     ) -> list[int]:
-        """Delete versions older than ``keep_from_version``, except pinned ones and the head."""
+        """Delete versions older than ``keep_from_version``, except pinned ones and the head.
+
+        Operators only. Writes a ``belief.pruned`` event so consumers learn of it.
+        """
         _check_scope(caller, scope_id)
+        if caller.caller_class != CallerClass.OPERATOR:
+            raise ScopeForbidden()
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
             limit = min(keep_from_version, rec.head_version)
@@ -643,6 +664,19 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
             removed = [n for n in self._store.version_numbers(pk) if n < limit]
             for n in removed:
                 self._store.delete_version_row(pk, n)
+            if removed:
+                head = self._version(pk, rec.head_version)
+                self._store.append_event(
+                    {
+                        "event_id": str(uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#pruned<{limit}")),
+                        "type": "belief.pruned",
+                        "scope_id": scope_id,
+                        "belief_key": belief_key,
+                        "version": head.version,
+                        "snapshot_digest": head.digest,
+                        "pruned_below": limit,
+                    }
+                )
             return removed
 
     # ------------------------------------------------------------------

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from mnemebrain_core.models import BeliefType, Polarity, TruthState
 
@@ -29,6 +29,7 @@ class CallerClass(str, Enum):
     VEYRACT_KERNEL = "veyract_kernel"
     HUMAN_APPROVAL = "human_approval"
     MIGRATION = "migration"
+    OPERATOR = "operator"  # retention and maintenance; never creates evidence
 
 
 class Caller(BaseModel):
@@ -39,6 +40,7 @@ class Caller(BaseModel):
     caller_id: str
     caller_class: CallerClass
     scopes: frozenset[str]
+    run_id: str | None = None  # the run this credential acts for, set by the server
 
 
 class Claim(BaseModel):
@@ -126,11 +128,15 @@ class EvidenceIntake(BaseModel):
     polarity: Polarity
     weight: float = Field(default=0.7, ge=0.0, le=1.0)
     reliability: float = Field(default=0.8, ge=0.0, le=1.0)
-    time_validity: datetime | None = None
-    producer_run_id: str | None = None
+    time_validity: AwareDatetime | None = None
     ledger_event_ref: str | None = None
     artifact_digest: str | None = None
     approval_kind: str | None = None  # "claim_confirmation" or "operation_approval"
+
+    @field_validator("time_validity")
+    @classmethod
+    def _to_utc(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else v.astimezone(timezone.utc)
 
 
 class EvidenceRef(BaseModel):
@@ -168,6 +174,14 @@ class EvidenceRecord(BaseModel):
     withdrawn: bool = False
     withdrawal_reason: str | None = None
 
+    @field_validator("recorded_at", "time_validity")
+    @classmethod
+    def _utc(cls, v: datetime | None) -> datetime | None:
+        """Store UTC; a naive time (legacy data) is taken to be UTC."""
+        if v is None:
+            return None
+        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+
 
 class BeliefVersion(BaseModel):
     """An immutable, reproducible belief revision."""
@@ -200,6 +214,7 @@ class Event(BaseModel):
     belief_key: str
     version: int
     snapshot_digest: str
+    pruned_below: int | None = None
 
 
 class LedgerVerificationError(PermissionError):

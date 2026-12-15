@@ -41,7 +41,7 @@ LEDGER = {
 
 class Verifier:
     def verify(
-        self, ledger_event_ref: str, scope_id: str, artifact_digest: str | None
+        self, ledger_event_ref, scope_id, artifact_digest, belief_key, polarity
     ) -> bool:
         return (ledger_event_ref, scope_id, artifact_digest) in LEDGER
 
@@ -164,11 +164,9 @@ def test_untrusted_evidence_cannot_change_the_qualified_value_or_set(prov) -> No
 
 
 def test_a_run_cannot_qualify_on_its_own_supporting_evidence(prov) -> None:
+    kernel_run9 = KERNEL.model_copy(update={"run_id": "run-9"})
     v = prov.add_evidence(
-        KERNEL,
-        S,
-        "k",
-        ledger_ev("a", "ledger:evt-1", "artifact:sha256:aa", producer_run_id="run-9"),
+        kernel_run9, S, "k", ledger_ev("a", "ledger:evt-1", "artifact:sha256:aa")
     )
     own = prov.qualified_read(
         AGENT, S, "k", v.version, SLICE, EvaluationContext(run_id="run-9")

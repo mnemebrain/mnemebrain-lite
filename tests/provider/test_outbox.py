@@ -13,10 +13,13 @@ from mnemebrain_core.provider import (
     VersionUnavailable,
 )
 
+from mnemebrain_core.provider import CallerClass
+
 from .conftest import caller
 
 S = "s"
 A = caller(S)
+OPS = caller(S, cls=CallerClass.OPERATOR, cid="ops")
 CLAIM = Claim(subject="svc", predicate="passes", object="unit")
 
 
@@ -49,6 +52,7 @@ def test_events_carry_identifiers_only_and_are_ordered_per_belief(provider) -> N
         "belief_key",
         "version",
         "snapshot_digest",
+        "pruned_below",
     }
     assert len({e.event_id for e in events}) == 3
 
@@ -101,15 +105,15 @@ def test_pinned_versions_survive_retention_and_unpinning_releases_them(
 ) -> None:
     _three_versions(provider)
     provider.pin(A, "run-7", S, "k", from_version=1)
-    assert provider.prune(A, S, "k", keep_from_version=2) == [0]
+    assert provider.prune(OPS, S, "k", keep_from_version=2) == [0]
     assert provider.get_version(A, S, "k", 1).version == 1
     provider.unpin(A, "run-7")
-    assert provider.prune(A, S, "k", keep_from_version=2) == [1]
+    assert provider.prune(OPS, S, "k", keep_from_version=2) == [1]
 
 
 def test_a_pruned_version_is_unavailable_never_silently_missing(provider) -> None:
     _three_versions(provider)
-    provider.prune(A, S, "k", keep_from_version=2)
+    provider.prune(OPS, S, "k", keep_from_version=2)
     with pytest.raises(VersionUnavailable):
         provider.get_version(A, S, "k", 0)
     with pytest.raises(VersionUnavailable):
@@ -120,7 +124,7 @@ def test_a_pruned_version_is_unavailable_never_silently_missing(provider) -> Non
 
 def test_the_head_is_never_pruned(provider) -> None:
     _three_versions(provider)
-    provider.prune(A, S, "k", keep_from_version=99)
+    provider.prune(OPS, S, "k", keep_from_version=99)
     assert provider.head(A, S, "k").version == 2
 
 
