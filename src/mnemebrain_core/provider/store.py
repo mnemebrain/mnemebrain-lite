@@ -36,6 +36,12 @@ SCHEMA = (
 )
 
 
+def _quote(path: str) -> str:
+    if "'" in path:
+        raise ValueError("paths with a single quote are not supported")
+    return path
+
+
 def belief_pk(scope_id: str, belief_key: str) -> str:
     if KEY_SEPARATOR in scope_id or KEY_SEPARATOR in belief_key:
         raise ValueError("scope_id and belief_key may not contain the unit separator")
@@ -137,6 +143,127 @@ class ProviderStore:
     def insert_belief_row_for_test(self, scope_id: str, key: str) -> None:
         """Insert without any application check (used to prove store-level uniqueness)."""
         self.create_belief_row(belief_pk(scope_id, key), scope_id, key, {})
+
+    # -- versions --------------------------------------------------------
+    def insert_version_row(
+        self, pk: str, version: int, data: dict[str, Any], dig: str
+    ) -> None:
+        self.q(
+            "CREATE (:PBeliefVersion {pk: $pk, belief_pk: $b, version: $v, data: $d, digest: $g})",
+            {
+                "pk": f"{pk}#{version}",
+                "b": pk,
+                "v": version,
+                "d": json.dumps(data),
+                "g": dig,
+            },
+        )
+
+    def get_version_row(self, pk: str, version: int) -> dict[str, Any] | None:
+        rows = self.q(
+            "MATCH (v:PBeliefVersion {pk: $pk}) RETURN v.data, v.digest",
+            {"pk": f"{pk}#{version}"},
+        )
+        if not rows:
+            return None
+        data = json.loads(rows[0][0])
+        data["digest"] = rows[0][1]
+        return cast(dict[str, Any], data)
+
+    def version_numbers(self, pk: str) -> list[int]:
+        rows = self.q(
+            "MATCH (v:PBeliefVersion) WHERE v.belief_pk = $b RETURN v.version ORDER BY v.version",
+            {"b": pk},
+        )
+        return [int(r[0]) for r in rows]
+
+    def delete_version_row(self, pk: str, version: int) -> None:
+        self.q("MATCH (v:PBeliefVersion {pk: $pk}) DELETE v", {"pk": f"{pk}#{version}"})
+
+    # -- evidence --------------------------------------------------------
+    def insert_evidence_row(
+        self, pk: str, evidence_id: str, revision: int, data: dict[str, Any]
+    ) -> None:
+        self.q(
+            "CREATE (:PEvidence {pk: $pk, evidence_id: $e, belief_pk: $b, revision: $r, data: $d})",
+            {
+                "pk": f"{evidence_id}#{revision}",
+                "e": evidence_id,
+                "b": pk,
+                "r": revision,
+                "d": json.dumps(data),
+            },
+        )
+
+    def get_evidence_row(
+        self, evidence_id: str, revision: int
+    ) -> dict[str, Any] | None:
+        rows = self.q(
+            "MATCH (e:PEvidence {pk: $pk}) RETURN e.data",
+            {"pk": f"{evidence_id}#{revision}"},
+        )
+        return None if not rows else cast(dict[str, Any], json.loads(rows[0][0]))
+
+    def evidence_rows_for(self, pk: str) -> list[dict[str, Any]]:
+        rows = self.q(
+            "MATCH (e:PEvidence) WHERE e.belief_pk = $b RETURN e.data "
+            "ORDER BY e.evidence_id, e.revision",
+            {"b": pk},
+        )
+        return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
+
+    # -- outbox ----------------------------------------------------------
+    def append_event(self, data: dict[str, Any]) -> int:
+        rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
+        position = int(rows[0][0] or 0) + 1
+        self.q(
+            "CREATE (:POutbox {position: $p, event_id: $e, data: $d})",
+            {
+                "p": position,
+                "e": data["event_id"],
+                "d": json.dumps({**data, "position": position}),
+            },
+        )
+        return position
+
+    def events_after(self, position: int, limit: int) -> list[dict[str, Any]]:
+        rows = self.q(
+            "MATCH (o:POutbox) WHERE o.position > $p RETURN o.data ORDER BY o.position LIMIT $n",
+            {"p": position, "n": limit},
+        )
+        return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
+
+    def max_position(self) -> int:
+        rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
+        return int(rows[0][0] or 0)
+
+    # -- legacy and backup -----------------------------------------------
+    def legacy_rows(self) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+        try:
+            beliefs = self.q("MATCH (b:Belief) RETURN b.id, b.data ORDER BY b.id")
+        except RuntimeError:
+            return []  # no legacy tables in this database
+        out = []
+        for bid, data in beliefs:
+            evs = self.q(
+                "MATCH (b:Belief {id: $id})-[:HAS_EVIDENCE]->(e:EvidenceNode) RETURN e.data "
+                "ORDER BY e.id",
+                {"id": bid},
+            )
+            out.append((json.loads(data), [json.loads(e[0]) for e in evs]))
+        return out
+
+    def export_to(self, directory: str) -> None:
+        with self._lock:
+            self._conn.execute(f"EXPORT DATABASE '{_quote(directory)}'")
+
+    @staticmethod
+    def import_from(directory: str, db_path: str) -> None:
+        db = kuzu.Database(db_path)
+        conn = kuzu.Connection(db)
+        conn.execute(f"IMPORT DATABASE '{_quote(directory)}'")
+        conn.close()
+        db.close()
 
     def close(self) -> None:
         with self._lock:

@@ -1,25 +1,46 @@
 """BeliefProvider: keyed, scoped, versioned, auditable beliefs for Veyract.
 
-Every public method takes the authenticated ``Caller`` first and checks the
-scope before touching the store, so an out-of-scope request is refused the
-same way whether or not anything exists there.
+Every public method that touches a scope takes the authenticated ``Caller``
+first and checks the scope before touching the store, so an out-of-scope
+request is refused the same way whether or not anything exists there.
+
+Every mutation that can change a value writes, in one transaction: the
+evidence revision (if any), the next ``BeliefVersion``, the head update and
+one outbox event.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from mnemebrain_core.models import BeliefType
+from mnemebrain_core.models import BeliefType, Polarity
+from mnemebrain_core.provider import calc
+from mnemebrain_core.provider.canonical import digest
 from mnemebrain_core.provider.models import (
     BeliefRecord,
+    BeliefVersion,
     Caller,
+    CallerClass,
     Claim,
+    Event,
+    EvidenceIntake,
+    EvidenceRecord,
+    EvidenceRef,
+    Lifecycle,
+    ProvenanceLevel,
     ScopeForbidden,
+    VersionNotFound,
 )
 from mnemebrain_core.provider.store import ProviderStore, belief_pk
 
+Clock = Callable[[], datetime]
+LEGACY_SCOPE = "legacy"
 
-def _now() -> datetime:
+
+def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
@@ -28,17 +49,31 @@ def _check_scope(caller: Caller, scope_id: str) -> None:
         raise ScopeForbidden()
 
 
-def _record(row: dict) -> BeliefRecord:
+def _record(row: dict[str, Any]) -> BeliefRecord:
     return BeliefRecord.model_validate(row)
+
+
+def _default_provenance(caller: Caller) -> ProvenanceLevel:
+    return {
+        CallerClass.AGENT: ProvenanceLevel.AGENT_ASSERTED,
+        CallerClass.EXTERNAL_OBSERVER: ProvenanceLevel.EXTERNAL_OBSERVED,
+        CallerClass.VEYRACT_OBSERVE: ProvenanceLevel.EXTERNAL_OBSERVED,
+        CallerClass.VEYRACT_KERNEL: ProvenanceLevel.EXTERNAL_OBSERVED,
+        CallerClass.HUMAN_APPROVAL: ProvenanceLevel.HUMAN_CONFIRMED,
+        CallerClass.MIGRATION: ProvenanceLevel.UNVERIFIED,
+    }[caller.caller_class]
 
 
 class BeliefProvider:
     """Versioned belief provider over an embedded Kùzu database."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, *, clock: Clock = _utc_now) -> None:
         self._store = ProviderStore(db_path)
+        self._clock = clock
 
-    # -- step 1: identity ------------------------------------------------
+    # ------------------------------------------------------------------
+    # step 1: identity
+    # ------------------------------------------------------------------
     def ensure_belief(
         self,
         caller: Caller,
@@ -47,7 +82,7 @@ class BeliefProvider:
         claim: Claim,
         belief_type: BeliefType = BeliefType.FACT,
     ) -> BeliefRecord:
-        """Create the keyed belief, or return it if it exists with the same claim."""
+        """Create the keyed belief at version 0, or return it if it exists with the same claim."""
         _check_scope(caller, scope_id)
         pk = belief_pk(scope_id, belief_key)
         with self._store.transaction():
@@ -59,14 +94,18 @@ class BeliefProvider:
                         f"belief key {belief_key!r} already holds a different claim"
                     )
                 return existing
+            now = self._clock()
             data = {
                 "scope_id": scope_id,
                 "belief_key": belief_key,
                 "claim": claim.model_dump(mode="json"),
                 "belief_type": belief_type.value,
-                "created_at": _now().isoformat(),
+                "created_at": now.isoformat(),
             }
             self._store.create_belief_row(pk, scope_id, belief_key, data)
+            self._write_version(
+                pk, scope_id, belief_key, belief_type, [], "created", now, 0
+            )
             return _record({**data, "head_version": 0})
 
     def get_belief(
@@ -90,6 +129,361 @@ class BeliefProvider:
             for b in self.list_beliefs(caller, scope_id)
             if needle in b.claim.text().lower()
         ]
+
+    # ------------------------------------------------------------------
+    # step 2: versions
+    # ------------------------------------------------------------------
+    def _require(self, scope_id: str, belief_key: str) -> tuple[str, BeliefRecord]:
+        pk = belief_pk(scope_id, belief_key)
+        row = self._store.get_belief_row(pk)
+        if row is None:
+            raise LookupError("belief not found")
+        return pk, _record(row)
+
+    def _version(self, pk: str, version: int) -> BeliefVersion:
+        row = self._store.get_version_row(pk, version)
+        if row is None:
+            raise VersionNotFound(f"version {version} not found")
+        return BeliefVersion.model_validate(row)
+
+    def _evidence(self, refs: list[EvidenceRef]) -> list[EvidenceRecord]:
+        out = []
+        for r in refs:
+            row = self._store.get_evidence_row(r.evidence_id, r.revision)
+            if row is None:
+                raise LookupError(f"evidence {r.evidence_id}#{r.revision} missing")
+            out.append(EvidenceRecord.model_validate(row))
+        return out
+
+    def _write_version(
+        self,
+        pk: str,
+        scope_id: str,
+        belief_key: str,
+        belief_type: BeliefType,
+        refs: list[EvidenceRef],
+        cause: str,
+        as_of: datetime,
+        version: int,
+        lifecycle: Lifecycle = Lifecycle.ACTIVE,
+        records: list[EvidenceRecord] | None = None,
+    ) -> BeliefVersion:
+        params = calc.current_parameters(belief_type)
+        recs = records if records is not None else self._evidence(refs)
+        value, confidence = calc.compute(recs, params, as_of)
+        draft = BeliefVersion(
+            scope_id=scope_id,
+            belief_key=belief_key,
+            version=version,
+            cause=cause,
+            value=value,
+            confidence=confidence,
+            lifecycle=lifecycle,
+            evidence=refs,
+            as_of=as_of,
+            calculation=params,
+            digest="",
+        )
+        body = draft.model_dump(mode="json", exclude={"digest"})
+        dig = digest("belief-version", body)
+        self._store.insert_version_row(pk, version, body, dig)
+        self._store.set_head(pk, version)
+        event_type = "belief.retracted" if cause == "retracted" else "belief.revised"
+        self._store.append_event(
+            {
+                "event_id": str(uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#{version}")),
+                "type": event_type,
+                "scope_id": scope_id,
+                "belief_key": belief_key,
+                "version": version,
+                "snapshot_digest": dig,
+            }
+        )
+        return draft.model_copy(update={"digest": dig})
+
+    def get_version(
+        self, caller: Caller, scope_id: str, belief_key: str, version: int
+    ) -> BeliefVersion:
+        """Read a stored version exactly as written (values never change at read time)."""
+        _check_scope(caller, scope_id)
+        return self._version(belief_pk(scope_id, belief_key), version)
+
+    def head(self, caller: Caller, scope_id: str, belief_key: str) -> BeliefVersion:
+        _check_scope(caller, scope_id)
+        pk, rec = self._require(scope_id, belief_key)
+        return self._version(pk, rec.head_version)
+
+    def verify_version(
+        self, caller: Caller, scope_id: str, belief_key: str, version: int
+    ) -> bool:
+        """Recompute a version from its immutable inputs and check value and digest."""
+        v = self.get_version(caller, scope_id, belief_key, version)
+        value, confidence = calc.compute(
+            self._evidence(v.evidence), v.calculation, v.as_of
+        )
+        body = v.model_dump(mode="json", exclude={"digest"})
+        return (
+            value == v.value
+            and confidence == v.confidence
+            and digest("belief-version", body) == v.digest
+        )
+
+    def add_evidence(
+        self, caller: Caller, scope_id: str, belief_key: str, intake: EvidenceIntake
+    ) -> BeliefVersion:
+        """Record evidence and the revision it causes, atomically."""
+        _check_scope(caller, scope_id)
+        with self._store.transaction():
+            pk, rec = self._require(scope_id, belief_key)
+            head = self._version(pk, rec.head_version)
+            now = self._clock()
+            record = EvidenceRecord(
+                evidence_id=str(uuid4()),
+                revision=1,
+                scope_id=scope_id,
+                belief_key=belief_key,
+                external_id=intake.external_id,
+                payload_digest=digest("payload", intake.model_dump(mode="json")),
+                source_ref=intake.source_ref,
+                content=intake.content,
+                polarity=intake.polarity,
+                weight=intake.weight,
+                reliability=intake.reliability,
+                recorded_at=now,
+                time_validity=intake.time_validity,
+                provenance_level=_default_provenance(caller),
+                caller_id=caller.caller_id,
+                producer_run_id=intake.producer_run_id,
+                ledger_event_ref=intake.ledger_event_ref,
+                artifact_digest=intake.artifact_digest,
+            )
+            self._store.insert_evidence_row(
+                pk, record.evidence_id, 1, record.model_dump(mode="json")
+            )
+            refs = [
+                *head.evidence,
+                EvidenceRef(evidence_id=record.evidence_id, revision=1),
+            ]
+            return self._write_version(
+                pk,
+                scope_id,
+                belief_key,
+                rec.belief_type,
+                refs,
+                "evidence_added",
+                now,
+                head.version + 1,
+                records=[*self._evidence(head.evidence), record],
+            )
+
+    def withdraw_evidence(
+        self,
+        caller: Caller,
+        scope_id: str,
+        belief_key: str,
+        evidence_id: str,
+        reason: str,
+    ) -> BeliefVersion:
+        """Withdraw evidence by writing a new, withdrawn revision of it."""
+        _check_scope(caller, scope_id)
+        with self._store.transaction():
+            pk, rec = self._require(scope_id, belief_key)
+            head = self._version(pk, rec.head_version)
+            current = next(
+                (r for r in head.evidence if r.evidence_id == str(evidence_id)), None
+            )
+            if current is None:
+                raise LookupError("evidence not found on this belief")
+            old = self._evidence([current])[0]
+            if old.withdrawn:
+                return head
+            now = self._clock()
+            new = old.model_copy(
+                update={
+                    "revision": old.revision + 1,
+                    "withdrawn": True,
+                    "withdrawal_reason": reason,
+                }
+            )
+            self._store.insert_evidence_row(
+                pk, new.evidence_id, new.revision, new.model_dump(mode="json")
+            )
+            refs = [
+                EvidenceRef(evidence_id=new.evidence_id, revision=new.revision)
+                if r.evidence_id == new.evidence_id
+                else r
+                for r in head.evidence
+            ]
+            return self._write_version(
+                pk,
+                scope_id,
+                belief_key,
+                rec.belief_type,
+                refs,
+                "evidence_withdrawn",
+                now,
+                head.version + 1,
+            )
+
+    def get_evidence(
+        self,
+        caller: Caller,
+        scope_id: str,
+        belief_key: str,
+        evidence_id: str,
+        revision: int,
+    ) -> EvidenceRecord:
+        _check_scope(caller, scope_id)
+        row = self._store.get_evidence_row(str(evidence_id), revision)
+        if (
+            row is None
+            or row["scope_id"] != scope_id
+            or row["belief_key"] != belief_key
+        ):
+            raise LookupError("evidence not found")
+        return EvidenceRecord.model_validate(row)
+
+    def list_evidence(
+        self, caller: Caller, scope_id: str, belief_key: str
+    ) -> list[EvidenceRecord]:
+        """Evidence revisions referenced by the head version."""
+        _check_scope(caller, scope_id)
+        pk = belief_pk(scope_id, belief_key)
+        row = self._store.get_belief_row(pk)
+        if row is None:
+            return []
+        return self._evidence(self._version(pk, row["head_version"]).evidence)
+
+    def apply_decay(self, as_of: datetime) -> list[BeliefVersion]:
+        """Scheduled decay: write a revision wherever decay moved the value.
+
+        A revision is written when the value changes or confidence moves by at
+        least ``decay_confidence_step``. This is a system job, not a caller op.
+        """
+        written = []
+        for pk in self._store.all_belief_pks():
+            with self._store.transaction():
+                row = self._store.get_belief_row(pk)
+                if row is None:
+                    continue
+                rec = _record(row)
+                head = self._version(pk, rec.head_version)
+                if head.lifecycle != Lifecycle.ACTIVE or as_of <= head.as_of:
+                    continue
+                value, conf = calc.compute(
+                    self._evidence(head.evidence), head.calculation, as_of
+                )
+                step = head.calculation["decay_confidence_step"]
+                if value == head.value and abs(conf - head.confidence) < step:
+                    continue
+                written.append(
+                    self._write_version(
+                        pk,
+                        rec.scope_id,
+                        rec.belief_key,
+                        rec.belief_type,
+                        head.evidence,
+                        "decay",
+                        as_of,
+                        head.version + 1,
+                    )
+                )
+        return written
+
+    # ------------------------------------------------------------------
+    # events
+    # ------------------------------------------------------------------
+    def read_events(
+        self, caller: Caller, after_position: int, limit: int = 1000
+    ) -> list[Event]:
+        """Events after ``after_position``, in order, limited to the caller's scopes."""
+        return [
+            Event.model_validate(row)
+            for row in self._store.events_after(after_position, limit)
+            if row["scope_id"] in caller.scopes
+        ]
+
+    # ------------------------------------------------------------------
+    # migration and backup (R09)
+    # ------------------------------------------------------------------
+    def migrate_legacy(self) -> int:
+        """Give every legacy BeliefMemory belief version 1 in scope ``legacy``.
+
+        Legacy evidence is copied as unverified, so it can never qualify for a gate.
+        Idempotent: beliefs already migrated are skipped.
+        """
+        migrated = 0
+        for data, evidence in self._store.legacy_rows():
+            key = f"legacy:{data['id']}"
+            pk = belief_pk(LEGACY_SCOPE, key)
+            if self._store.get_belief_row(pk) is not None:
+                continue
+            btype = BeliefType(data.get("belief_type", BeliefType.INFERENCE.value))
+            now = self._clock()
+            claim = Claim(
+                subject="legacy", predicate="claims", object=data.get("claim", "")
+            )
+            with self._store.transaction():
+                row = {
+                    "scope_id": LEGACY_SCOPE,
+                    "belief_key": key,
+                    "claim": claim.model_dump(mode="json"),
+                    "belief_type": btype.value,
+                    "created_at": now.isoformat(),
+                }
+                self._store.create_belief_row(pk, LEGACY_SCOPE, key, row)
+                self._write_version(pk, LEGACY_SCOPE, key, btype, [], "created", now, 0)
+                records = []
+                for ev in evidence:
+                    rec = EvidenceRecord(
+                        evidence_id=str(ev["id"]),
+                        revision=1,
+                        scope_id=LEGACY_SCOPE,
+                        belief_key=key,
+                        external_id=f"legacy:{ev['id']}",
+                        payload_digest=digest("payload", ev),
+                        source_ref=ev.get("source_ref", ""),
+                        content=ev.get("content", ""),
+                        polarity=Polarity(ev["polarity"]),
+                        weight=ev["weight"],
+                        reliability=ev["reliability"],
+                        recorded_at=ev["timestamp"],
+                        time_validity=ev.get("time_validity"),
+                        provenance_level=ProvenanceLevel.UNVERIFIED,
+                        caller_id="migration",
+                        withdrawn=not ev.get("valid", True),
+                    )
+                    self._store.insert_evidence_row(
+                        pk, rec.evidence_id, 1, rec.model_dump(mode="json")
+                    )
+                    records.append(rec)
+                refs = [
+                    EvidenceRef(evidence_id=r.evidence_id, revision=1) for r in records
+                ]
+                self._write_version(
+                    pk,
+                    LEGACY_SCOPE,
+                    key,
+                    btype,
+                    refs,
+                    "migrated",
+                    now,
+                    1,
+                    records=records,
+                )
+            migrated += 1
+        return migrated
+
+    def backup(self, directory: str) -> None:
+        """Export the whole database, version history and outbox included."""
+        self._store.export_to(directory)
+
+    @classmethod
+    def restore(
+        cls, directory: str, db_path: str, *, clock: Clock = _utc_now
+    ) -> BeliefProvider:
+        ProviderStore.import_from(directory, db_path)
+        return cls(db_path, clock=clock)
 
     def close(self) -> None:
         self._store.close()

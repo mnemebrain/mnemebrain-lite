@@ -21,16 +21,20 @@ from mnemebrain_core.models import (
 )
 
 
-def effective_weight(evidence: Evidence, belief_type: BeliefType) -> float:
+def effective_weight(
+    evidence: Evidence, belief_type: BeliefType, as_of: datetime | None = None
+) -> float:
     """Apply time decay to evidence weight at compute time — not stored.
 
     Returns 0.0 for invalid or expired evidence.
     Applies exponential decay based on belief type half-life.
+    ``as_of`` fixes the evaluation time (default: now), so a result can be
+    reproduced later.
     """
     if not evidence.valid:
         return 0.0
 
-    now = datetime.now(timezone.utc)
+    now = as_of if as_of is not None else datetime.now(timezone.utc)
 
     if evidence.time_validity and now > evidence.time_validity:
         return 0.0
@@ -43,7 +47,7 @@ def effective_weight(evidence: Evidence, belief_type: BeliefType) -> float:
 
 
 def compute_truth_state(
-    evidence: list[Evidence], belief_type: BeliefType
+    evidence: list[Evidence], belief_type: BeliefType, as_of: datetime | None = None
 ) -> TruthState:
     """Compute TruthState from evidence ledger — pure function.
 
@@ -54,12 +58,12 @@ def compute_truth_state(
     - NEITHER: insufficient evidence in either direction
     """
     support = sum(
-        effective_weight(e, belief_type)
+        effective_weight(e, belief_type, as_of)
         for e in evidence
         if e.polarity == Polarity.SUPPORTS
     )
     attack = sum(
-        effective_weight(e, belief_type)
+        effective_weight(e, belief_type, as_of)
         for e in evidence
         if e.polarity == Polarity.ATTACKS
     )
@@ -76,7 +80,9 @@ def compute_truth_state(
     return TruthState.NEITHER
 
 
-def compute_confidence(evidence: list[Evidence], belief_type: BeliefType) -> float:
+def compute_confidence(
+    evidence: list[Evidence], belief_type: BeliefType, as_of: datetime | None = None
+) -> float:
     """Compute confidence as derived ranking output — log-odds with sigmoid.
 
     Confidence is used only for ranking, not as ground truth.
@@ -88,7 +94,7 @@ def compute_confidence(evidence: list[Evidence], belief_type: BeliefType) -> flo
 
     log_odds = 0.0
     for e in active:
-        ew = effective_weight(e, belief_type)
+        ew = effective_weight(e, belief_type, as_of)
         delta = (ew - 0.5) * 2
         if e.polarity == Polarity.ATTACKS:
             delta = -delta

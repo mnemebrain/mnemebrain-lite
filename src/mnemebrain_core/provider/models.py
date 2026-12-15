@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mnemebrain_core.models import BeliefType
+from mnemebrain_core.models import BeliefType, Polarity, TruthState
 
 KEY_SEPARATOR = "\x1f"
 
@@ -66,3 +67,110 @@ class BeliefRecord(BaseModel):
     belief_type: BeliefType
     created_at: datetime
     head_version: int = Field(ge=0)
+
+
+class Lifecycle(str, Enum):
+    """Belief lifecycle. ``retracted`` is a state, not the value ``false``."""
+
+    ACTIVE = "active"
+    RETRACTED = "retracted"
+
+
+class ProvenanceLevel(str, Enum):
+    """How far evidence can be trusted. Assigned by the server, never by a payload."""
+
+    UNVERIFIED = "unverified"
+    AGENT_ASSERTED = "agent_asserted"
+    EXTERNAL_OBSERVED = "external_observed"
+    LEDGER_VERIFIED = "ledger_verified"
+    HUMAN_CONFIRMED = "human_confirmed"
+
+
+class VersionNotFound(LookupError):
+    """The requested version does not exist."""
+
+
+class EvidenceIntake(BaseModel):
+    """Evidence as submitted. Has no provenance field: the server assigns it."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    external_id: str = Field(min_length=1)
+    source_ref: str
+    content: str
+    polarity: Polarity
+    weight: float = Field(default=0.7, ge=0.0, le=1.0)
+    reliability: float = Field(default=0.8, ge=0.0, le=1.0)
+    time_validity: datetime | None = None
+    producer_run_id: str | None = None
+    ledger_event_ref: str | None = None
+    artifact_digest: str | None = None
+    approval_kind: str | None = None  # "claim_confirmation" or "operation_approval"
+
+
+class EvidenceRef(BaseModel):
+    """Pointer to one immutable evidence revision."""
+
+    model_config = ConfigDict(frozen=True)
+
+    evidence_id: str
+    revision: int
+
+
+class EvidenceRecord(BaseModel):
+    """One immutable evidence revision."""
+
+    model_config = ConfigDict(frozen=True)
+
+    evidence_id: str
+    revision: int
+    scope_id: str
+    belief_key: str
+    external_id: str
+    payload_digest: str
+    source_ref: str
+    content: str
+    polarity: Polarity
+    weight: float
+    reliability: float
+    recorded_at: datetime
+    time_validity: datetime | None = None
+    provenance_level: ProvenanceLevel
+    caller_id: str
+    producer_run_id: str | None = None
+    ledger_event_ref: str | None = None
+    artifact_digest: str | None = None
+    withdrawn: bool = False
+    withdrawal_reason: str | None = None
+
+
+class BeliefVersion(BaseModel):
+    """An immutable, reproducible belief revision."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope_id: str
+    belief_key: str
+    version: int
+    cause: str
+    value: TruthState
+    confidence: float
+    lifecycle: Lifecycle
+    evidence: list[EvidenceRef]
+    as_of: datetime
+    calculation: dict[str, Any]
+    digest: str
+
+
+class Event(BaseModel):
+    """Outbox event: identifiers only, never content."""
+
+    model_config = ConfigDict(frozen=True)
+
+    position: int
+    event_id: str
+    type: str
+    scope_id: str
+    belief_key: str
+    version: int
+    snapshot_digest: str
