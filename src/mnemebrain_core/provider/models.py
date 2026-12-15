@@ -180,7 +180,11 @@ class EvidenceRecord(BaseModel):
         """Store UTC; a naive time (legacy data) is taken to be UTC."""
         if v is None:
             return None
-        return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+        return (
+            v.replace(tzinfo=timezone.utc)
+            if v.tzinfo is None
+            else v.astimezone(timezone.utc)
+        )
 
 
 class BeliefVersion(BaseModel):
@@ -226,11 +230,17 @@ class OperationApprovalNotEvidence(ValueError):
 
 
 class LedgerVerifier(Protocol):
-    """Checks that a ledger event is committed and matches its scope and artifact digest."""
+    """Checks that a committed ledger event vouches for this claim in this scope."""
 
     def verify(
-        self, ledger_event_ref: str, scope_id: str, artifact_digest: str | None
-    ) -> bool: ...
+        self,
+        ledger_event_ref: str,
+        scope_id: str,
+        artifact_digest: str | None,
+        belief_key: str,
+        polarity: str,
+    ) -> bool:
+        """True only if the event is committed and is about this belief and polarity."""
 
 
 class QualificationPolicy(BaseModel):

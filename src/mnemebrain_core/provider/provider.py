@@ -637,7 +637,9 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
             if from_version > rec.head_version:
                 raise VersionNotFound(f"version {from_version} not found")
             if not stored or from_version < stored[0]:
-                raise VersionUnavailable(f"version {from_version} was removed by retention")
+                raise VersionUnavailable(
+                    f"version {from_version} was removed by retention"
+                )
             self._store.insert_pin(run_id, pk, from_version)
 
     def unpin(self, caller: Caller, run_id: str) -> None:
@@ -668,7 +670,9 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 head = self._version(pk, rec.head_version)
                 self._store.append_event(
                     {
-                        "event_id": str(uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#pruned<{limit}")),
+                        "event_id": str(
+                            uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#pruned<{limit}")
+                        ),
                         "type": "belief.pruned",
                         "scope_id": scope_id,
                         "belief_key": belief_key,
