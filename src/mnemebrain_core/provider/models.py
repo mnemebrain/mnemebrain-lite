@@ -94,6 +94,23 @@ class VersionNotFound(LookupError):
     """The requested version does not exist."""
 
 
+class VersionUnavailable(VersionNotFound):
+    """The version existed but was removed by retention: history is not establishable."""
+
+
+class SyncStatus(BaseModel):
+    """What a consumer needs to judge its own synchronization."""
+
+    model_config = ConfigDict(frozen=True)
+
+    head_position: int
+    watermark: int  # every event up to this position is committed and readable
+    heartbeat_at: datetime
+
+    def state_for(self, consumer_position: int) -> str:
+        return "synchronized" if consumer_position >= self.watermark else "catching_up"
+
+
 class EvidenceIntake(BaseModel):
     """Evidence as submitted. Has no provenance field: the server assigns it."""
 

@@ -33,7 +33,9 @@ from mnemebrain_core.provider.models import (
     Lifecycle,
     ProvenanceLevel,
     ScopeForbidden,
+    SyncStatus,
     VersionNotFound,
+    VersionUnavailable,
 )
 from mnemebrain_core.provider.store import ProviderStore, belief_pk
 
@@ -144,6 +146,9 @@ class BeliefProvider:
     def _version(self, pk: str, version: int) -> BeliefVersion:
         row = self._store.get_version_row(pk, version)
         if row is None:
+            belief = self._store.get_belief_row(pk)
+            if belief is not None and 0 <= version < belief["head_version"]:
+                raise VersionUnavailable(f"version {version} was removed by retention")
             raise VersionNotFound(f"version {version} not found")
         return BeliefVersion.model_validate(row)
 
@@ -420,11 +425,68 @@ class BeliefProvider:
         self, caller: Caller, after_position: int, limit: int = 1000
     ) -> list[Event]:
         """Events after ``after_position``, in order, limited to the caller's scopes."""
-        return [
-            Event.model_validate(row)
-            for row in self._store.events_after(after_position, limit)
-            if row["scope_id"] in caller.scopes
-        ]
+        rows = self._store.events_after(after_position, limit, caller.scopes)
+        return [Event.model_validate(row) for row in rows]
+
+    def sync_status(self, caller: Caller) -> SyncStatus:
+        """Head position, watermark and heartbeat for a consumer.
+
+        Positions are global; the head is the last position in the caller's
+        scopes. Writes are serialized and each position is assigned inside the
+        transaction that commits it, so every position up to the head is
+        committed: the watermark equals the head position.
+        """
+        position = self._store.max_position(caller.scopes)
+        return SyncStatus(
+            head_position=position, watermark=position, heartbeat_at=self._clock()
+        )
+
+    def versions_since(
+        self, caller: Caller, scope_id: str, belief_key: str, from_version: int
+    ) -> list[BeliefVersion]:
+        """Every version from ``from_version`` to the head (bootstrap and backfill, F01).
+
+        Raises VersionUnavailable if any of them was pruned: the consumer must
+        report its history as not establishable, never as synchronized.
+        """
+        _check_scope(caller, scope_id)
+        pk, rec = self._require(scope_id, belief_key)
+        return [self._version(pk, n) for n in range(from_version, rec.head_version + 1)]
+
+    def pin(
+        self,
+        caller: Caller,
+        run_id: str,
+        scope_id: str,
+        belief_key: str,
+        from_version: int,
+    ) -> None:
+        """Keep versions from ``from_version`` onward while ``run_id`` is active (R12)."""
+        _check_scope(caller, scope_id)
+        pk, _ = self._require(scope_id, belief_key)
+        with self._store.transaction():
+            self._store.insert_pin(run_id, pk, from_version)
+
+    def unpin(self, caller: Caller, run_id: str) -> None:
+        """Release every pin of ``run_id`` in the caller's scopes."""
+        with self._store.transaction():
+            self._store.delete_pins(run_id, caller.scopes)
+
+    def prune(
+        self, caller: Caller, scope_id: str, belief_key: str, keep_from_version: int
+    ) -> list[int]:
+        """Delete versions older than ``keep_from_version``, except pinned ones and the head."""
+        _check_scope(caller, scope_id)
+        with self._store.transaction():
+            pk, rec = self._require(scope_id, belief_key)
+            limit = min(keep_from_version, rec.head_version)
+            pinned = self._store.min_pinned_version(pk)
+            if pinned is not None:
+                limit = min(limit, pinned)
+            removed = [n for n in self._store.version_numbers(pk) if n < limit]
+            for n in removed:
+                self._store.delete_version_row(pk, n)
+            return removed
 
     # ------------------------------------------------------------------
     # migration and backup (R09)

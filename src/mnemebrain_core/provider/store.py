@@ -30,7 +30,7 @@ SCHEMA = (
     "pk STRING, payload_digest STRING, evidence_id STRING, result STRING, "
     "PRIMARY KEY(pk))",
     "CREATE NODE TABLE IF NOT EXISTS POutbox("
-    "position INT64, event_id STRING, data STRING, PRIMARY KEY(position))",
+    "position INT64, event_id STRING, scope_id STRING, data STRING, PRIMARY KEY(position))",
     "CREATE NODE TABLE IF NOT EXISTS PPin("
     "pk STRING, run_id STRING, belief_pk STRING, from_version INT64, PRIMARY KEY(pk))",
 )
@@ -249,8 +249,9 @@ class ProviderStore:
         rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
         position = int(rows[0][0] or 0) + 1
         self.q(
-            "CREATE (:POutbox {position: $p, event_id: $e, data: $d})",
+            "CREATE (:POutbox {position: $p, event_id: $e, scope_id: $s, data: $d})",
             {
+                "s": data["scope_id"],
                 "p": position,
                 "e": data["event_id"],
                 "d": json.dumps({**data, "position": position}),
@@ -258,16 +259,53 @@ class ProviderStore:
         )
         return position
 
-    def events_after(self, position: int, limit: int) -> list[dict[str, Any]]:
+    def events_after(
+        self, position: int, limit: int, scopes: frozenset[str]
+    ) -> list[dict[str, Any]]:
         rows = self.q(
-            "MATCH (o:POutbox) WHERE o.position > $p RETURN o.data ORDER BY o.position LIMIT $n",
-            {"p": position, "n": limit},
+            "MATCH (o:POutbox) WHERE o.position > $p AND list_contains($scopes, o.scope_id) "
+            "RETURN o.data ORDER BY o.position LIMIT $n",
+            {"p": position, "n": limit, "scopes": sorted(scopes)},
         )
         return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
 
-    def max_position(self) -> int:
-        rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
+    def max_position(self, scopes: frozenset[str] | None = None) -> int:
+        if scopes is None:
+            rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
+        else:
+            rows = self.q(
+                "MATCH (o:POutbox) WHERE list_contains($scopes, o.scope_id) "
+                "RETURN max(o.position)",
+                {"scopes": sorted(scopes)},
+            )
         return int(rows[0][0] or 0)
+
+    # -- retention pins --------------------------------------------------
+    def insert_pin(self, run_id: str, pk: str, from_version: int) -> None:
+        self.q(
+            "MERGE (p:PPin {pk: $pk}) SET p.run_id = $r, p.belief_pk = $b, p.from_version = $v",
+            {
+                "pk": f"{run_id}{KEY_SEPARATOR}{pk}",
+                "r": run_id,
+                "b": pk,
+                "v": from_version,
+            },
+        )
+
+    def delete_pins(self, run_id: str, scopes: frozenset[str]) -> None:
+        rows = self.q(
+            "MATCH (p:PPin) WHERE p.run_id = $r RETURN p.pk, p.belief_pk", {"r": run_id}
+        )
+        for pin_pk, bpk in rows:
+            if bpk.split(KEY_SEPARATOR, 1)[0] in scopes:
+                self.q("MATCH (p:PPin {pk: $pk}) DELETE p", {"pk": pin_pk})
+
+    def min_pinned_version(self, pk: str) -> int | None:
+        rows = self.q(
+            "MATCH (p:PPin) WHERE p.belief_pk = $b RETURN min(p.from_version)",
+            {"b": pk},
+        )
+        return None if not rows or rows[0][0] is None else int(rows[0][0])
 
     # -- legacy and backup -----------------------------------------------
     def legacy_rows(self) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:

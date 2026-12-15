@@ -14,9 +14,12 @@ from mnemebrain_core.provider.models import (
     Lifecycle,
     ProvenanceLevel,
     ScopeForbidden,
+    SyncStatus,
     VersionNotFound,
+    VersionUnavailable,
 )
 from mnemebrain_core.provider.provider import BeliefProvider
+from mnemebrain_core.provider.relay import OutboxRelay
 
 __all__ = [
     "BeliefProvider",
@@ -33,5 +36,8 @@ __all__ = [
     "Lifecycle",
     "ProvenanceLevel",
     "ScopeForbidden",
+    "OutboxRelay",
+    "SyncStatus",
     "VersionNotFound",
+    "VersionUnavailable",
 ]
