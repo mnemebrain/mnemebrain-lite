@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -195,3 +195,56 @@ class Event(BaseModel):
     belief_key: str
     version: int
     snapshot_digest: str
+
+
+class LedgerVerificationError(PermissionError):
+    """Ledger-verified evidence must reference a committed ledger event that matches."""
+
+
+class OperationApprovalNotEvidence(ValueError):
+    """An operation approval is never evidence for a claim (R13)."""
+
+
+class LedgerVerifier(Protocol):
+    """Checks that a ledger event is committed and matches its scope and artifact digest."""
+
+    def verify(
+        self, ledger_event_ref: str, scope_id: str, artifact_digest: str | None
+    ) -> bool: ...
+
+
+class QualificationPolicy(BaseModel):
+    """Which provenance levels count toward a gate."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    accepted_levels: frozenset[ProvenanceLevel]
+
+
+class EvaluationContext(BaseModel):
+    """Who is asking: the run being gated, plus free attributes included in the digest."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str | None = None
+    attributes: dict[str, str] = Field(default_factory=dict)
+
+
+class QualifiedResult(BaseModel):
+    """A qualified view of one belief version, reproducible from its digest inputs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope_id: str
+    belief_key: str
+    version: int
+    value: TruthState
+    confidence: float
+    lifecycle: Lifecycle
+    as_of: datetime
+    included: list[EvidenceRef]
+    excluded: list[EvidenceRef]
+    policy_digest: str
+    context_digest: str
+    digest: str

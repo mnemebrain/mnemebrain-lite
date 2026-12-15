@@ -20,6 +20,12 @@ from mnemebrain_core.models import BeliefType, Polarity
 from mnemebrain_core.provider import calc
 from mnemebrain_core.provider.canonical import digest
 from mnemebrain_core.provider.models import (
+    EvaluationContext,
+    LedgerVerificationError,
+    LedgerVerifier,
+    OperationApprovalNotEvidence,
+    QualificationPolicy,
+    QualifiedResult,
     BeliefRecord,
     BeliefVersion,
     Caller,
@@ -56,23 +62,54 @@ def _record(row: dict[str, Any]) -> BeliefRecord:
     return BeliefRecord.model_validate(row)
 
 
-def _default_provenance(caller: Caller) -> ProvenanceLevel:
+def _assign_provenance(
+    caller: Caller,
+    scope_id: str,
+    intake: EvidenceIntake,
+    verifier: LedgerVerifier | None,
+) -> ProvenanceLevel:
+    """Provenance from the authenticated caller class; the payload never sets it (I02, R02, R13)."""
+    if intake.approval_kind == "operation_approval":
+        raise OperationApprovalNotEvidence(
+            "an operation approval is not evidence for a claim"
+        )
+    cls = caller.caller_class
+    if cls == CallerClass.HUMAN_APPROVAL:
+        if intake.approval_kind != "claim_confirmation":
+            raise OperationApprovalNotEvidence(
+                "human evidence must be a confirmation of this claim"
+            )
+        return ProvenanceLevel.HUMAN_CONFIRMED
+    if cls == CallerClass.VEYRACT_KERNEL and intake.ledger_event_ref is not None:
+        if verifier is None or not verifier.verify(
+            intake.ledger_event_ref, scope_id, intake.artifact_digest
+        ):
+            raise LedgerVerificationError(
+                "ledger event unknown, uncommitted or mismatched"
+            )
+        return ProvenanceLevel.LEDGER_VERIFIED
     return {
         CallerClass.AGENT: ProvenanceLevel.AGENT_ASSERTED,
         CallerClass.EXTERNAL_OBSERVER: ProvenanceLevel.EXTERNAL_OBSERVED,
         CallerClass.VEYRACT_OBSERVE: ProvenanceLevel.EXTERNAL_OBSERVED,
         CallerClass.VEYRACT_KERNEL: ProvenanceLevel.EXTERNAL_OBSERVED,
-        CallerClass.HUMAN_APPROVAL: ProvenanceLevel.HUMAN_CONFIRMED,
         CallerClass.MIGRATION: ProvenanceLevel.UNVERIFIED,
-    }[caller.caller_class]
+    }[cls]
 
 
 class BeliefProvider:
     """Versioned belief provider over an embedded Kùzu database."""
 
-    def __init__(self, db_path: str, *, clock: Clock = _utc_now) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        clock: Clock = _utc_now,
+        ledger_verifier: LedgerVerifier | None = None,
+    ) -> None:
         self._store = ProviderStore(db_path)
         self._clock = clock
+        self._ledger = ledger_verifier
 
     # ------------------------------------------------------------------
     # step 1: identity
@@ -243,6 +280,7 @@ class BeliefProvider:
         the version the first submission committed; another payload is a conflict.
         """
         _check_scope(caller, scope_id)
+        level = _assign_provenance(caller, scope_id, intake, self._ledger)
         payload_digest = digest("payload", intake.model_dump(mode="json"))
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
@@ -272,7 +310,7 @@ class BeliefProvider:
                 reliability=intake.reliability,
                 recorded_at=now,
                 time_validity=intake.time_validity,
-                provenance_level=_default_provenance(caller),
+                provenance_level=level,
                 caller_id=caller.caller_id,
                 producer_run_id=intake.producer_run_id,
                 ledger_event_ref=intake.ledger_event_ref,
@@ -427,6 +465,79 @@ class BeliefProvider:
         """Events after ``after_position``, in order, limited to the caller's scopes."""
         rows = self._store.events_after(after_position, limit, caller.scopes)
         return [Event.model_validate(row) for row in rows]
+
+    def qualified_read(
+        self,
+        caller: Caller,
+        scope_id: str,
+        belief_key: str,
+        version: int,
+        policy: QualificationPolicy,
+        context: EvaluationContext,
+    ) -> QualifiedResult:
+        """Value of one version counting only evidence the policy accepts (N1).
+
+        Computed from that version's immutable evidence revisions at its
+        ``as_of`` with its stored calculation, so the same version, policy and
+        context always give the same result and digest. A run's own supporting
+        evidence (``producer_run_id == context.run_id``) never counts for it.
+        """
+        v = self.get_version(caller, scope_id, belief_key, version)
+        records = self._evidence(v.evidence)
+        included, excluded = [], []
+        for rec in records:
+            own_support = (
+                context.run_id is not None
+                and rec.producer_run_id == context.run_id
+                and rec.polarity == Polarity.SUPPORTS
+            )
+            ok = rec.provenance_level in policy.accepted_levels and not own_support
+            (included if ok else excluded).append(rec)
+        value, confidence = calc.compute(included, v.calculation, v.as_of)
+        policy_digest = digest(
+            "qualification-policy",
+            {
+                "name": policy.name,
+                "accepted_levels": sorted(lv.value for lv in policy.accepted_levels),
+            },
+        )
+        context_digest = digest("evaluation-context", context.model_dump(mode="json"))
+        inc = [
+            EvidenceRef(evidence_id=r.evidence_id, revision=r.revision)
+            for r in included
+        ]
+        exc = [
+            EvidenceRef(evidence_id=r.evidence_id, revision=r.revision)
+            for r in excluded
+        ]
+        body = {
+            "scope_id": scope_id,
+            "belief_key": belief_key,
+            "version": v.version,
+            "version_digest": v.digest,
+            "value": value.value,
+            "confidence": confidence,
+            "lifecycle": v.lifecycle.value,
+            "as_of": v.model_dump(mode="json")["as_of"],
+            "included": [r.model_dump() for r in inc],
+            "excluded": [r.model_dump() for r in exc],
+            "policy_digest": policy_digest,
+            "context_digest": context_digest,
+        }
+        return QualifiedResult(
+            scope_id=scope_id,
+            belief_key=belief_key,
+            version=v.version,
+            value=value,
+            confidence=confidence,
+            lifecycle=v.lifecycle,
+            as_of=v.as_of,
+            included=inc,
+            excluded=exc,
+            policy_digest=policy_digest,
+            context_digest=context_digest,
+            digest=digest("qualified-evaluation", body),
+        )
 
     def sync_status(self, caller: Caller) -> SyncStatus:
         """Head position, watermark and heartbeat for a consumer.

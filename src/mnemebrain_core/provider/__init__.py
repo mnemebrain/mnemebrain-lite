@@ -1,6 +1,12 @@
 """Versioned, auditable belief provider (integration plan steps 1–6)."""
 
 from mnemebrain_core.provider.models import (
+    EvaluationContext,
+    LedgerVerificationError,
+    LedgerVerifier,
+    OperationApprovalNotEvidence,
+    QualificationPolicy,
+    QualifiedResult,
     BeliefRecord,
     BeliefVersion,
     Caller,
@@ -22,6 +28,12 @@ from mnemebrain_core.provider.provider import BeliefProvider
 from mnemebrain_core.provider.relay import OutboxRelay
 
 __all__ = [
+    "EvaluationContext",
+    "LedgerVerificationError",
+    "LedgerVerifier",
+    "OperationApprovalNotEvidence",
+    "QualificationPolicy",
+    "QualifiedResult",
     "BeliefProvider",
     "BeliefRecord",
     "BeliefVersion",
