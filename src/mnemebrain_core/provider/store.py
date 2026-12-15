@@ -50,14 +50,13 @@ def belief_pk(scope_id: str, belief_key: str) -> str:
     return f"{scope_id}{KEY_SEPARATOR}{belief_key}"
 
 
-class ProviderStore:
+class ProviderStore:  # pylint: disable=too-many-public-methods  # the one storage boundary
     """One embedded database, one connection, writes serialized by a lock."""
 
     def __init__(self, db_path: str) -> None:
         self._db = kuzu.Database(db_path)
         self._conn = kuzu.Connection(self._db)
         self._lock = threading.RLock()
-        self._depth = 0
         for stmt in SCHEMA:
             self._conn.execute(stmt)
 
@@ -75,28 +74,18 @@ class ProviderStore:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Run the block in one write transaction. Nested use joins the outer one."""
+        """Run the block in one write transaction (not re-entrant)."""
         with self._lock:
-            if self._depth:
-                self._depth += 1
-                try:
-                    yield
-                finally:
-                    self._depth -= 1
-                return
             self._conn.execute("BEGIN TRANSACTION")
-            self._depth = 1
             try:
                 yield
             except BaseException:
-                self._depth = 0
                 try:
                     self._conn.execute("ROLLBACK")
                 except RuntimeError as exc:  # Kùzu already ended it (decision 0001)
                     if "No active transaction" not in str(exc):
                         raise
                 raise
-            self._depth = 0
             self._conn.execute("COMMIT")
 
     # -- beliefs ---------------------------------------------------------
@@ -204,14 +193,6 @@ class ProviderStore:
         )
         return None if not rows else cast(dict[str, Any], json.loads(rows[0][0]))
 
-    def evidence_rows_for(self, pk: str) -> list[dict[str, Any]]:
-        rows = self.q(
-            "MATCH (e:PEvidence) WHERE e.belief_pk = $b RETURN e.data "
-            "ORDER BY e.evidence_id, e.revision",
-            {"b": pk},
-        )
-        return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
-
     # -- intake ----------------------------------------------------------
     def get_intake_row(self, scope_id: str, external_id: str) -> dict[str, Any] | None:
         rows = self.q(
@@ -269,15 +250,11 @@ class ProviderStore:
         )
         return [cast(dict[str, Any], json.loads(r[0])) for r in rows]
 
-    def max_position(self, scopes: frozenset[str] | None = None) -> int:
-        if scopes is None:
-            rows = self.q("MATCH (o:POutbox) RETURN max(o.position)")
-        else:
-            rows = self.q(
-                "MATCH (o:POutbox) WHERE list_contains($scopes, o.scope_id) "
-                "RETURN max(o.position)",
-                {"scopes": sorted(scopes)},
-            )
+    def max_position(self, scopes: frozenset[str]) -> int:
+        rows = self.q(
+            "MATCH (o:POutbox) WHERE list_contains($scopes, o.scope_id) RETURN max(o.position)",
+            {"scopes": sorted(scopes)},
+        )
         return int(rows[0][0] or 0)
 
     # -- retention pins --------------------------------------------------

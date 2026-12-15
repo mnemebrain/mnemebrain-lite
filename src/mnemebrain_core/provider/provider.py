@@ -98,7 +98,32 @@ def _assign_provenance(
     }[cls]
 
 
-class BeliefProvider:
+def _refs(records: list[EvidenceRecord]) -> list[EvidenceRef]:
+    return [
+        EvidenceRef(evidence_id=r.evidence_id, revision=r.revision) for r in records
+    ]
+
+
+def _partition(
+    records: list[EvidenceRecord],
+    policy: QualificationPolicy,
+    context: EvaluationContext,
+) -> tuple[list[EvidenceRecord], list[EvidenceRecord]]:
+    """Split evidence into what the policy counts and what it excludes."""
+    included: list[EvidenceRecord] = []
+    excluded: list[EvidenceRecord] = []
+    for rec in records:
+        own_support = (
+            context.run_id is not None
+            and rec.producer_run_id == context.run_id
+            and rec.polarity == Polarity.SUPPORTS
+        )
+        ok = rec.provenance_level in policy.accepted_levels and not own_support
+        (included if ok else excluded).append(rec)
+    return included, excluded
+
+
+class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider API facade
     """Versioned belief provider over an embedded Kùzu database."""
 
     def __init__(
@@ -210,12 +235,14 @@ class BeliefProvider:
         as_of: datetime,
         version: int,
         lifecycle: Lifecycle = Lifecycle.ACTIVE,
-        records: list[EvidenceRecord] | None = None,
         note: str | None = None,
     ) -> BeliefVersion:
+        """Compute and commit the next version (caller holds the transaction).
+
+        Evidence rows written earlier in the same transaction are visible here.
+        """
         params = calc.current_parameters(belief_type)
-        recs = records if records is not None else self._evidence(refs)
-        value, confidence = calc.compute(recs, params, as_of)
+        value, confidence = calc.compute(self._evidence(refs), params, as_of)
         draft = BeliefVersion(
             scope_id=scope_id,
             belief_key=belief_key,
@@ -230,18 +257,26 @@ class BeliefProvider:
             note=note,
             digest="",
         )
+        return self._commit_version(pk, draft)
+
+    def _commit_version(self, pk: str, draft: BeliefVersion) -> BeliefVersion:
+        """Insert the version, move the head and append its event (one transaction)."""
         body = draft.model_dump(mode="json", exclude={"digest"})
         dig = digest("belief-version", body)
-        self._store.insert_version_row(pk, version, body, dig)
-        self._store.set_head(pk, version)
-        event_type = "belief.retracted" if cause == "retracted" else "belief.revised"
+        self._store.insert_version_row(pk, draft.version, body, dig)
+        self._store.set_head(pk, draft.version)
+        event_type = (
+            "belief.retracted" if draft.cause == "retracted" else "belief.revised"
+        )
         self._store.append_event(
             {
-                "event_id": str(uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#{version}")),
+                "event_id": str(
+                    uuid5(NAMESPACE_URL, f"mnemebrain:{pk}#{draft.version}")
+                ),
                 "type": event_type,
-                "scope_id": scope_id,
-                "belief_key": belief_key,
-                "version": version,
+                "scope_id": draft.scope_id,
+                "belief_key": draft.belief_key,
+                "version": draft.version,
                 "snapshot_digest": dig,
             }
         )
@@ -344,7 +379,6 @@ class BeliefProvider:
                 "evidence_added",
                 now,
                 head.version + 1,
-                records=[*self._evidence(head.evidence), record],
             )
 
     def withdraw_evidence(
@@ -517,49 +551,9 @@ class BeliefProvider:
         evidence (``producer_run_id == context.run_id``) never counts for it.
         """
         v = self.get_version(caller, scope_id, belief_key, version)
-        records = self._evidence(v.evidence)
-        included: list[EvidenceRecord] = []
-        excluded: list[EvidenceRecord] = []
-        for rec in records:
-            own_support = (
-                context.run_id is not None
-                and rec.producer_run_id == context.run_id
-                and rec.polarity == Polarity.SUPPORTS
-            )
-            ok = rec.provenance_level in policy.accepted_levels and not own_support
-            (included if ok else excluded).append(rec)
+        included, excluded = _partition(self._evidence(v.evidence), policy, context)
         value, confidence = calc.compute(included, v.calculation, v.as_of)
-        policy_digest = digest(
-            "qualification-policy",
-            {
-                "name": policy.name,
-                "accepted_levels": sorted(lv.value for lv in policy.accepted_levels),
-            },
-        )
-        context_digest = digest("evaluation-context", context.model_dump(mode="json"))
-        inc = [
-            EvidenceRef(evidence_id=r.evidence_id, revision=r.revision)
-            for r in included
-        ]
-        exc = [
-            EvidenceRef(evidence_id=r.evidence_id, revision=r.revision)
-            for r in excluded
-        ]
-        body = {
-            "scope_id": scope_id,
-            "belief_key": belief_key,
-            "version": v.version,
-            "version_digest": v.digest,
-            "value": value.value,
-            "confidence": confidence,
-            "lifecycle": v.lifecycle.value,
-            "as_of": v.model_dump(mode="json")["as_of"],
-            "included": [r.model_dump() for r in inc],
-            "excluded": [r.model_dump() for r in exc],
-            "policy_digest": policy_digest,
-            "context_digest": context_digest,
-        }
-        return QualifiedResult(
+        result = QualifiedResult(
             scope_id=scope_id,
             belief_key=belief_key,
             version=v.version,
@@ -567,11 +561,28 @@ class BeliefProvider:
             confidence=confidence,
             lifecycle=v.lifecycle,
             as_of=v.as_of,
-            included=inc,
-            excluded=exc,
-            policy_digest=policy_digest,
-            context_digest=context_digest,
-            digest=digest("qualified-evaluation", body),
+            included=_refs(included),
+            excluded=_refs(excluded),
+            policy_digest=digest(
+                "qualification-policy",
+                {
+                    "name": policy.name,
+                    "accepted_levels": sorted(
+                        lv.value for lv in policy.accepted_levels
+                    ),
+                },
+            ),
+            context_digest=digest(
+                "evaluation-context", context.model_dump(mode="json")
+            ),
+            digest="",
+        )
+        body = {
+            **result.model_dump(mode="json", exclude={"digest"}),
+            "version_digest": v.digest,
+        }
+        return result.model_copy(
+            update={"digest": digest("qualified-evaluation", body)}
         )
 
     def sync_status(self, caller: Caller) -> SyncStatus:
@@ -700,7 +711,6 @@ class BeliefProvider:
                     "migrated",
                     now,
                     1,
-                    records=records,
                 )
             migrated += 1
         return migrated

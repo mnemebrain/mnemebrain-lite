@@ -47,12 +47,8 @@ def _number(x: float) -> str:
 
 def canonical_json(value: Any) -> str:
     """Serialize ``value`` as RFC 8785 canonical JSON."""
-    if value is None:
-        return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
+    if value is None or isinstance(value, bool):
+        return {None: "null", True: "true", False: "false"}[value]
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):

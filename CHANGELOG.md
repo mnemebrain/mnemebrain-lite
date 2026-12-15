@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `mnemebrain_core.provider`: versioned belief provider for kernel integration (integration plan steps 1–6)
+  - stable `(scope_id, belief_key)` identity, structured claims, scope checks on every read and write
+  - immutable `BeliefVersion` records with every calculation parameter and RFC 8785 / SHA-256 digests; explicit decay revisions; `get_version`, `verify_version`
+  - immutable evidence revisions (withdrawal is a new revision); idempotent intake by `external_id`; `ledger_event_ref` and `artifact_digest` fields
+  - transactional outbox, `OutboxRelay`, `sync_status`, `versions_since`, retention with run pins
+  - server-assigned provenance, `LedgerVerifier`, `qualified_read` with policy and context digests
+  - `retract_belief` lifecycle state and `belief.retracted` events
+  - legacy migration (`migrate_legacy`) and `backup` / `restore`
+- Kùzu durability characterization tests and decision record 0001
+- Optional `as_of` argument on `effective_weight`, `compute_truth_state` and `compute_confidence`
+
 ## [0.1.0a6] - 2026-03-13
 
 ### Added
