@@ -86,6 +86,10 @@ class ProvenanceLevel(str, Enum):
     HUMAN_CONFIRMED = "human_confirmed"
 
 
+class BeliefRetracted(ValueError):
+    """The belief is retracted and takes no new evidence."""
+
+
 class IntakeConflict(ValueError):
     """An external id was reused with a different payload or for another belief."""
 
@@ -180,6 +184,7 @@ class BeliefVersion(BaseModel):
     evidence: list[EvidenceRef]
     as_of: datetime
     calculation: dict[str, Any]
+    note: str | None = None
     digest: str
 
 

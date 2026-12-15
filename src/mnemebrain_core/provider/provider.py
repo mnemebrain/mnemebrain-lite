@@ -20,6 +20,7 @@ from mnemebrain_core.models import BeliefType, Polarity
 from mnemebrain_core.provider import calc
 from mnemebrain_core.provider.canonical import digest
 from mnemebrain_core.provider.models import (
+    BeliefRetracted,
     EvaluationContext,
     LedgerVerificationError,
     LedgerVerifier,
@@ -210,6 +211,7 @@ class BeliefProvider:
         version: int,
         lifecycle: Lifecycle = Lifecycle.ACTIVE,
         records: list[EvidenceRecord] | None = None,
+        note: str | None = None,
     ) -> BeliefVersion:
         params = calc.current_parameters(belief_type)
         recs = records if records is not None else self._evidence(refs)
@@ -225,6 +227,7 @@ class BeliefProvider:
             evidence=refs,
             as_of=as_of,
             calculation=params,
+            note=note,
             digest="",
         )
         body = draft.model_dump(mode="json", exclude={"digest"})
@@ -295,6 +298,8 @@ class BeliefProvider:
                     )
                 return self._version(pk, seen["version"])
             head = self._version(pk, rec.head_version)
+            if head.lifecycle == Lifecycle.RETRACTED:
+                raise BeliefRetracted("belief is retracted")
             now = self._clock()
             record = EvidenceRecord(
                 evidence_id=str(uuid4()),
@@ -355,6 +360,8 @@ class BeliefProvider:
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
             head = self._version(pk, rec.head_version)
+            if head.lifecycle == Lifecycle.RETRACTED:
+                raise BeliefRetracted("belief is retracted")
             current = next(
                 (r for r in head.evidence if r.evidence_id == str(evidence_id)), None
             )
@@ -389,6 +396,33 @@ class BeliefProvider:
                 "evidence_withdrawn",
                 now,
                 head.version + 1,
+            )
+
+    def retract_belief(
+        self, caller: Caller, scope_id: str, belief_key: str, reason: str
+    ) -> BeliefVersion:
+        """Retract the belief as a new version; history is never deleted (N13).
+
+        Retraction is a lifecycle state, not the value ``false``: the version
+        keeps the value its evidence gives and emits ``belief.retracted``.
+        """
+        _check_scope(caller, scope_id)
+        with self._store.transaction():
+            pk, rec = self._require(scope_id, belief_key)
+            head = self._version(pk, rec.head_version)
+            if head.lifecycle == Lifecycle.RETRACTED:
+                return head
+            return self._write_version(
+                pk,
+                scope_id,
+                belief_key,
+                rec.belief_type,
+                head.evidence,
+                "retracted",
+                self._clock(),
+                head.version + 1,
+                lifecycle=Lifecycle.RETRACTED,
+                note=reason,
             )
 
     def get_evidence(
