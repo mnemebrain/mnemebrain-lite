@@ -162,6 +162,29 @@ uv run python -m mnemebrain_core
 
 ---
 
+## Belief provider (versioned, scoped, auditable)
+
+`mnemebrain_core.provider.BeliefProvider` is the integration surface for an execution kernel such as Veyract. It keeps the same Belnap model and adds what a consumer needs to pin and audit a belief:
+
+- **Stable identity:** `(scope_id, belief_key)` with a structured `Claim(subject, predicate, object, negated)`; similarity never merges keyed beliefs.
+- **Versions:** every change writes an immutable `BeliefVersion` (value, confidence, lifecycle, evidence revisions, `as_of`, every calculation parameter, RFC 8785 digest). Values never change at read time; decay is an explicit `apply_decay(as_of)` revision.
+- **Idempotent intake:** `external_id` + payload digest; a retry returns the committed result, another payload is a conflict.
+- **Outbox:** `belief.revised` / `belief.retracted` events with identifiers only, `OutboxRelay` (at least once, ordered), `sync_status`, `versions_since`, retention with run pins.
+- **Qualified reads:** provenance is assigned from the authenticated caller class; `qualified_read(version, policy, context)` returns value, included/excluded evidence and a digest.
+- **Lifecycle:** `retract_belief` is a state, not `false`; missing is `None`, not `neither`.
+
+```python
+from mnemebrain_core.provider import BeliefProvider, Caller, CallerClass, Claim, EvidenceIntake
+
+p = BeliefProvider("./beliefs.db")
+me = Caller(caller_id="agent-1", caller_class=CallerClass.AGENT, scopes=frozenset({"acme/api"}))
+p.ensure_belief(me, "acme/api", "build-42-unit", Claim(subject="build:42", predicate="passes", object="suite:unit"))
+v = p.add_evidence(me, "acme/api", "build-42-unit", EvidenceIntake(external_id="ci-run-981", source_ref="ci", content="312 passed", polarity="supports"))
+print(v.version, v.value, v.digest)
+```
+
+Storage durability: see `docs/decisions/0001-kuzu-durability.md`. Plan: `docs/plans/2026-12-15-belief-provider.md`.
+
 ## Documentation
 
 Detailed documentation is available in the `/docs` folder:

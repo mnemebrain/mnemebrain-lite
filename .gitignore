@@ -227,3 +227,4 @@ CLAUDE.*.md
 mnemebrain_data
 *.wal
 
+.superpowers/
