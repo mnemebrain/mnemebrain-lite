@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - server-assigned provenance, `LedgerVerifier`, `qualified_read` with policy and context digests
   - `retract_belief` lifecycle state and `belief.retracted` events
   - legacy migration (`migrate_legacy`) and `backup` / `restore`
+  - authority rules: ledger-verified and human-confirmed evidence can be withdrawn only by the kernel or the human-approval path; other evidence by its producer or an operator; retraction and `reinstate_belief` by the belief's creator or an authority class (`NotAuthorized`)
+  - reserved key prefixes (`semantic:` for the consolidation class, `legacy:` for migration)
+  - idempotent intake is bound to the producing caller, run and provenance level
+  - version digests commit to a digest of every evidence revision they reference
 - Kùzu durability characterization tests and decision record 0001
 - Optional `as_of` argument on `effective_weight`, `compute_truth_state` and `compute_confidence`
 

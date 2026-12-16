@@ -167,7 +167,7 @@ def test_concurrent_writers_lose_nothing(tmp_path: Path) -> None:
                     try:
                         c.execute("ROLLBACK")
                     except RuntimeError:
-                        pass
+                        pass  # Kùzu already ended the failed transaction (decision 0001)
                     if attempt == 199:
                         errors.append(exc)
                     time.sleep(0.001)

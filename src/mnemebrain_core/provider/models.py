@@ -30,6 +30,7 @@ class CallerClass(str, Enum):
     HUMAN_APPROVAL = "human_approval"
     MIGRATION = "migration"
     OPERATOR = "operator"  # retention and maintenance; never creates evidence
+    CONSOLIDATION = "consolidation"  # the Phase 5 daemon; owns semantic: keys
 
 
 class Caller(BaseModel):
@@ -69,6 +70,7 @@ class BeliefRecord(BaseModel):
     belief_type: BeliefType
     created_at: datetime
     head_version: int = Field(ge=0)
+    created_by: str | None = None
 
 
 class Lifecycle(str, Enum):
@@ -86,6 +88,14 @@ class ProvenanceLevel(str, Enum):
     EXTERNAL_OBSERVED = "external_observed"
     LEDGER_VERIFIED = "ledger_verified"
     HUMAN_CONFIRMED = "human_confirmed"
+
+
+class NotAuthorized(PermissionError):
+    """The caller is in scope but lacks authority for this operation."""
+
+
+# Key prefixes only one caller class may create.
+RESERVED_PREFIXES: dict[str, "CallerClass"] = {}
 
 
 class BeliefRetracted(ValueError):
@@ -146,6 +156,7 @@ class EvidenceRef(BaseModel):
 
     evidence_id: str
     revision: int
+    digest: str | None = None  # commitment to the revision's full content
 
 
 class EvidenceRecord(BaseModel):
@@ -278,3 +289,8 @@ class QualifiedResult(BaseModel):
     policy_digest: str
     context_digest: str
     digest: str
+
+
+RESERVED_PREFIXES.update(
+    {"semantic:": CallerClass.CONSOLIDATION, "legacy:": CallerClass.MIGRATION}
+)
