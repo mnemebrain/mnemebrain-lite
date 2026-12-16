@@ -20,7 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - authority rules: ledger-verified and human-confirmed evidence can be withdrawn only by the kernel or the human-approval path; other evidence by its producer or an operator; retraction and `reinstate_belief` by the belief's creator or an authority class (`NotAuthorized`)
   - reserved key prefixes (`semantic:` for the consolidation class, `legacy:` for migration)
   - idempotent intake is bound to the producing caller, run and provenance level
-  - version digests commit to a digest of every evidence revision they reference
+  - version digests commit to a digest of every evidence revision they reference; `qualified_read` refuses a tampered snapshot (`SnapshotIntegrityError`)
+  - evidence on reserved (`semantic:`, `legacy:`) beliefs is written only by the owning class
+  - lifecycle versions record `actor_id`, `actor_class` and an optional `reason_code`
+  - intake keeps a receipt of the committed version, so a retry after retention returns the original result
+  - pins belong to the caller that set them; `unpin` releases only the caller's own (operators: all) and returns the count
+  - contracts and their tests: `docs/contracts/belief-integrity.md`
 - Kùzu durability characterization tests and decision record 0001
 - Optional `as_of` argument on `effective_weight`, `compute_truth_state` and `compute_confidence`
 

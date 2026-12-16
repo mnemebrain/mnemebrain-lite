@@ -32,7 +32,8 @@ SCHEMA = (
     "CREATE NODE TABLE IF NOT EXISTS POutbox("
     "position INT64, event_id STRING, scope_id STRING, data STRING, PRIMARY KEY(position))",
     "CREATE NODE TABLE IF NOT EXISTS PPin("
-    "pk STRING, run_id STRING, belief_pk STRING, from_version INT64, PRIMARY KEY(pk))",
+    "pk STRING, run_id STRING, belief_pk STRING, from_version INT64, owner STRING, "
+    "PRIMARY KEY(pk))",
 )
 
 
@@ -258,24 +259,28 @@ class ProviderStore:  # pylint: disable=too-many-public-methods  # the one stora
         return int(rows[0][0] or 0)
 
     # -- retention pins --------------------------------------------------
-    def insert_pin(self, run_id: str, pk: str, from_version: int) -> None:
+    def insert_pin(self, run_id: str, pk: str, from_version: int, owner: str) -> None:
+        pin_pk = f"{run_id}{KEY_SEPARATOR}{owner}{KEY_SEPARATOR}{pk}"
         self.q(
-            "MERGE (p:PPin {pk: $pk}) SET p.run_id = $r, p.belief_pk = $b, p.from_version = $v",
-            {
-                "pk": f"{run_id}{KEY_SEPARATOR}{pk}",
-                "r": run_id,
-                "b": pk,
-                "v": from_version,
-            },
+            "MERGE (p:PPin {pk: $pk}) SET p.run_id = $r, p.belief_pk = $b, "
+            "p.from_version = $v, p.owner = $o",
+            {"pk": pin_pk, "r": run_id, "b": pk, "v": from_version, "o": owner},
         )
 
-    def delete_pins(self, run_id: str, scopes: frozenset[str]) -> None:
+    def delete_pins(
+        self, run_id: str, scopes: frozenset[str], owner: str | None
+    ) -> int:
+        """Delete pins of ``run_id`` in ``scopes``; only ``owner``'s unless owner is None."""
         rows = self.q(
-            "MATCH (p:PPin) WHERE p.run_id = $r RETURN p.pk, p.belief_pk", {"r": run_id}
+            "MATCH (p:PPin) WHERE p.run_id = $r RETURN p.pk, p.belief_pk, p.owner",
+            {"r": run_id},
         )
-        for pin_pk, bpk in rows:
-            if bpk.split(KEY_SEPARATOR, 1)[0] in scopes:
+        removed = 0
+        for pin_pk, bpk, pin_owner in rows:
+            if bpk.split(KEY_SEPARATOR, 1)[0] in scopes and owner in (None, pin_owner):
                 self.q("MATCH (p:PPin {pk: $pk}) DELETE p", {"pk": pin_pk})
+                removed += 1
+        return removed
 
     def min_pinned_version(self, pk: str) -> int | None:
         rows = self.q(

@@ -90,6 +90,10 @@ class ProvenanceLevel(str, Enum):
     HUMAN_CONFIRMED = "human_confirmed"
 
 
+class SnapshotIntegrityError(ValueError):
+    """Stored evidence no longer matches the digest its version committed to."""
+
+
 class NotAuthorized(PermissionError):
     """The caller is in scope but lacks authority for this operation."""
 
@@ -214,6 +218,9 @@ class BeliefVersion(BaseModel):
     as_of: datetime
     calculation: dict[str, Any]
     note: str | None = None
+    actor_id: str | None = None  # who caused this version (None: system job)
+    actor_class: str | None = None
+    reason_code: str | None = None  # structured reason for lifecycle changes
     digest: str
 
 

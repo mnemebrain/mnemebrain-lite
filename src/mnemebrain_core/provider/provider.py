@@ -20,6 +20,7 @@ from mnemebrain_core.models import BeliefType, Polarity
 from mnemebrain_core.provider import calc
 from mnemebrain_core.provider.canonical import digest
 from mnemebrain_core.provider.models import (
+    SnapshotIntegrityError,
     RESERVED_PREFIXES,
     NotAuthorized,
     BeliefRetracted,
@@ -159,6 +160,22 @@ def _check_may_change_lifecycle(caller: Caller, belief: BeliefRecord) -> None:
     raise NotAuthorized("not authorized to retract or reinstate this belief")
 
 
+def _reserved_owner(belief_key: str) -> CallerClass | None:
+    lowered = belief_key.lower()
+    return next(
+        (c for pre, c in RESERVED_PREFIXES.items() if lowered.startswith(pre)), None
+    )
+
+
+def _check_reserved_mutation(caller: Caller, belief_key: str) -> None:
+    """Evidence on a reserved belief is written only by the class that owns its namespace."""
+    owner = _reserved_owner(belief_key)
+    if owner is not None and caller.caller_class != owner:
+        raise NotAuthorized(
+            f"evidence on these beliefs is written only by {owner.value}"
+        )
+
+
 def _check_key_namespace(caller: Caller, belief_key: str) -> None:
     lowered = belief_key.lower()
     owner = next(
@@ -168,6 +185,15 @@ def _check_key_namespace(caller: Caller, belief_key: str) -> None:
         raise NotAuthorized(f"keys with this prefix are reserved for {owner.value}")
     if owner is None and caller.caller_class == CallerClass.CONSOLIDATION:
         raise NotAuthorized("the consolidation class writes only semantic: keys")
+
+
+def _verify_commitments(version: BeliefVersion, records: list[EvidenceRecord]) -> None:
+    """Every evidence revision must still match the digest its version committed to."""
+    for ref, rec in zip(version.evidence, records, strict=True):
+        if ref.digest is not None and ref.digest != _ref(rec).digest:
+            raise SnapshotIntegrityError(
+                f"evidence {ref.evidence_id}#{ref.revision} does not match its committed digest"
+            )
 
 
 def _partition(
@@ -238,7 +264,15 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
             }
             self._store.create_belief_row(pk, scope_id, belief_key, data)
             self._write_version(
-                pk, scope_id, belief_key, belief_type, [], "created", now, 0
+                pk,
+                scope_id,
+                belief_key,
+                belief_type,
+                [],
+                "created",
+                now,
+                0,
+                actor=caller,
             )
             return _record({**data, "head_version": 0})
 
@@ -302,13 +336,15 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         cause: str,
         as_of: datetime,
         version: int,
-        lifecycle: Lifecycle = Lifecycle.ACTIVE,
-        note: str | None = None,
+        **meta: Any,
     ) -> BeliefVersion:
         """Compute and commit the next version (caller holds the transaction).
 
         Evidence rows written earlier in the same transaction are visible here.
+        ``meta``: ``lifecycle`` (default active), ``note``, ``actor`` (the Caller,
+        None for system jobs) and ``reason_code``.
         """
+        actor: Caller | None = meta.get("actor")
         params = calc.current_parameters(belief_type)
         value, confidence = calc.compute(self._evidence(refs), params, as_of)
         draft = BeliefVersion(
@@ -318,11 +354,14 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
             cause=cause,
             value=value,
             confidence=confidence,
-            lifecycle=lifecycle,
+            lifecycle=meta.get("lifecycle", Lifecycle.ACTIVE),
             evidence=refs,
             as_of=as_of,
             calculation=params,
-            note=note,
+            note=meta.get("note"),
+            actor_id=actor.caller_id if actor else None,
+            actor_class=actor.caller_class.value if actor else None,
+            reason_code=meta.get("reason_code"),
             digest="",
         )
         return self._commit_version(pk, draft)
@@ -369,10 +408,9 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         """Recompute a version from its immutable inputs and check value and digest."""
         v = self.get_version(caller, scope_id, belief_key, version)
         records = self._evidence(v.evidence)
-        if any(
-            ref.digest is not None and ref.digest != _ref(rec).digest
-            for ref, rec in zip(v.evidence, records, strict=True)
-        ):
+        try:
+            _verify_commitments(v, records)
+        except SnapshotIntegrityError:
             return False
         value, confidence = calc.compute(records, v.calculation, v.as_of)
         body = v.model_dump(mode="json", exclude={"digest"})
@@ -391,6 +429,7 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         the version the first submission committed; another payload is a conflict.
         """
         _check_scope(caller, scope_id)
+        _check_reserved_mutation(caller, belief_key)
         level = _assign_provenance(caller, scope_id, belief_key, intake, self._ledger)
         payload_digest = digest("payload", intake.model_dump(mode="json"))
         with self._store.transaction():
@@ -407,6 +446,8 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                     raise IntakeConflict(
                         "external_id already used by another producer or payload"
                     )
+                if "receipt" in seen:
+                    return BeliefVersion.model_validate(seen["receipt"])
                 return self._version(pk, seen["version"])
             head = self._version(pk, rec.head_version)
             if head.lifecycle == Lifecycle.RETRACTED:
@@ -435,21 +476,8 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
             self._store.insert_evidence_row(
                 pk, record.evidence_id, 1, record.model_dump(mode="json")
             )
-            self._store.insert_intake_row(
-                scope_id,
-                intake.external_id,
-                payload_digest,
-                record.evidence_id,
-                {
-                    "belief_key": belief_key,
-                    "version": head.version + 1,
-                    "caller_id": caller.caller_id,
-                    "run_id": caller.run_id,
-                    "provenance_level": level.value,
-                },
-            )
             refs = [*head.evidence, _ref(record)]
-            return self._write_version(
+            version = self._write_version(
                 pk,
                 scope_id,
                 belief_key,
@@ -458,7 +486,25 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 "evidence_added",
                 now,
                 head.version + 1,
+                actor=caller,
             )
+            # The receipt keeps the committed result, so a retry after retention
+            # pruned that version still gets it back (second review, finding 17).
+            self._store.insert_intake_row(
+                scope_id,
+                intake.external_id,
+                payload_digest,
+                record.evidence_id,
+                {
+                    "belief_key": belief_key,
+                    "version": version.version,
+                    "caller_id": caller.caller_id,
+                    "run_id": caller.run_id,
+                    "provenance_level": level.value,
+                    "receipt": version.model_dump(mode="json"),
+                },
+            )
+            return version
 
     def withdraw_evidence(
         self,
@@ -470,6 +516,7 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
     ) -> BeliefVersion:
         """Withdraw evidence by writing a new, withdrawn revision of it."""
         _check_scope(caller, scope_id)
+        _check_reserved_mutation(caller, belief_key)
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
             head = self._version(pk, rec.head_version)
@@ -508,10 +555,16 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 "evidence_withdrawn",
                 now,
                 head.version + 1,
+                actor=caller,
             )
 
     def retract_belief(
-        self, caller: Caller, scope_id: str, belief_key: str, reason: str
+        self,
+        caller: Caller,
+        scope_id: str,
+        belief_key: str,
+        reason: str,
+        reason_code: str | None = None,
     ) -> BeliefVersion:
         """Retract the belief as a new version; history is never deleted (N13).
 
@@ -536,10 +589,17 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 head.version + 1,
                 lifecycle=Lifecycle.RETRACTED,
                 note=reason,
+                actor=caller,
+                reason_code=reason_code,
             )
 
     def reinstate_belief(
-        self, caller: Caller, scope_id: str, belief_key: str, reason: str
+        self,
+        caller: Caller,
+        scope_id: str,
+        belief_key: str,
+        reason: str,
+        reason_code: str | None = None,
     ) -> BeliefVersion:
         """Make a retracted belief active again as a new version (history kept).
 
@@ -562,6 +622,8 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 self._clock(),
                 head.version + 1,
                 note=reason,
+                actor=caller,
+                reason_code=reason_code,
             )
 
     def get_evidence(
@@ -656,6 +718,8 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         evidence (``producer_run_id == context.run_id``) never counts for it.
         """
         v = self.get_version(caller, scope_id, belief_key, version)
+        records = self._evidence(v.evidence)
+        _verify_commitments(v, records)
         included, excluded = _partition(self._evidence(v.evidence), policy, context)
         value, confidence = calc.compute(included, v.calculation, v.as_of)
         result = QualifiedResult(
@@ -723,8 +787,13 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
         belief_key: str,
         from_version: int,
     ) -> None:
-        """Keep versions from ``from_version`` onward while ``run_id`` is active (R12)."""
+        """Keep versions from ``from_version`` onward while ``run_id`` is active (R12).
+
+        The pin belongs to the caller. A run-bound credential may pin only its own run.
+        """
         _check_scope(caller, scope_id)
+        if caller.run_id is not None and caller.run_id != run_id:
+            raise NotAuthorized("a run-bound credential pins only its own run")
         with self._store.transaction():
             pk, rec = self._require(scope_id, belief_key)
             stored = self._store.version_numbers(pk)
@@ -734,12 +803,15 @@ class BeliefProvider:  # pylint: disable=too-many-public-methods  # the provider
                 raise VersionUnavailable(
                     f"version {from_version} was removed by retention"
                 )
-            self._store.insert_pin(run_id, pk, from_version)
+            self._store.insert_pin(run_id, pk, from_version, caller.caller_id)
 
-    def unpin(self, caller: Caller, run_id: str) -> None:
-        """Release every pin of ``run_id`` in the caller's scopes."""
+    def unpin(self, caller: Caller, run_id: str) -> int:
+        """Release the caller's own pins of ``run_id`` (operators: all). Returns the count."""
+        owner = (
+            None if caller.caller_class == CallerClass.OPERATOR else caller.caller_id
+        )
         with self._store.transaction():
-            self._store.delete_pins(run_id, caller.scopes)
+            return self._store.delete_pins(run_id, caller.scopes, owner)
 
     def prune(
         self, caller: Caller, scope_id: str, belief_key: str, keep_from_version: int
