@@ -183,7 +183,7 @@ v = p.add_evidence(me, "acme/api", "build-42-unit", EvidenceIntake(external_id="
 print(v.version, v.value, v.digest)
 ```
 
-Storage durability: see `docs/decisions/0001-kuzu-durability.md`. Plan: `docs/plans/2026-12-15-belief-provider.md`.
+Storage durability: see `docs/decisions/0001-kuzu-durability.md`.
 
 ## Documentation
 

@@ -25,4 +25,4 @@ The provider's guarantees, each held by named regression tests. A change that we
 
 ## 3. Operational integrity
 
-Resource limits for embedding and consolidation live in the core repo (`mnemebrain.phase5`); see its tests `test_review3_core.py`.
+Resource limits for embedding and consolidation are not enforced by `mnemebrain_core`; the service that embeds it is responsible for them.
