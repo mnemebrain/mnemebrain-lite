@@ -149,6 +149,20 @@ uv run python -m mnemebrain_core
 
 > **Intel Mac note:** `sentence-transformers` requires PyTorch, which no longer ships x86_64 macOS wheels (torch 2.3+). Use `mnemebrain-lite[openai]` instead — it works on any platform. Without any embedding provider, `/believe` and `/explain` return **501 Not Implemented**. All other endpoints work.
 
+### CPU vs GPU for local embeddings
+
+With the `embeddings` extra, sentence-transformers runs on the GPU when PyTorch reports CUDA as available, and on the CPU otherwise. The default model (`all-MiniLM-L6-v2`) is small, so the CPU is fast enough for most local use.
+
+```bash
+# GPU (default when CUDA is available)
+uv run python -m mnemebrain_core
+
+# Force CPU: hide the GPUs from PyTorch
+CUDA_VISIBLE_DEVICES="" uv run python -m mnemebrain_core
+```
+
+> **Older NVIDIA GPUs:** the locked PyTorch build (`torch` 2.13, CUDA 13.0) only ships kernels for compute capability 7.5 and newer. On an older card (e.g. Pascal, such as a Quadro P2000 with CC 6.1) the server starts with a `UserWarning` about the GPU, then every embedding call fails with `CUDA error: no kernel image is available for execution on the device`. Run with `CUDA_VISIBLE_DEVICES=""` to use the CPU instead. To check your card, run `nvidia-smi --query-gpu=name,compute_cap --format=csv`.
+
 ---
 
 ## Core Operations
